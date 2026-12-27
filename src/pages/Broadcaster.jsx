@@ -25,7 +25,17 @@ import StealthDimScreen from "@/components/StealthDimScreen";
 import StealthHomeScreen from "@/components/StealthHomeScreen";
 import { makePairingCode, peerIdForCode } from "@/lib/pairing";
 import { createPeer, destroyPeer, waitForOpen } from "@/lib/peerClient";
-import { pickRecorderMime, recorderExtension } from "@/lib/recording";
+import { canRecord, pickRecorderMime, recorderExtension } from "@/lib/recording";
+import { saveRecording } from "@/lib/recordStore";
+import {
+  buildAck,
+  buildStatus,
+  cameraChangeRejection,
+  createCommandQueue,
+  isIOSDevice,
+  openReplacementVideoTrack,
+  parseRemoteCommand,
+} from "@/lib/remoteControl";
 import { viewerLink } from "@/lib/site";
 import { getDeviceName, getPairingCode, setDeviceName, setPairingCode } from "@/lib/storage";
 import { requestWakeLock } from "@/lib/wakeLock";
@@ -52,16 +62,28 @@ export default function Broadcaster() {
   const tapTimerRef = useRef(null);
   const autoStartAttemptedRef = useRef(false);
   const mediaRecorderRef = useRef(null);
-  const recordChunksRef = useRef([]);
   const recordingUrlRef = useRef(null);
+  const connsRef = useRef([]);
+  const remoteRef = useRef({
+    facing: "environment",
+    quality: "720p",
+    micOn: true,
+    torchOn: false,
+    zoom: null,
+    recording: false,
+    recordStartedAt: 0,
+  });
 
   const stopRecorder = () => {
     const rec = mediaRecorderRef.current;
     if (!rec) return;
+    // Detach first so a fast stop-then-restart can create a new recorder
+    // immediately; the old recorder's onstop guards on identity and will
+    // not clear state belonging to the new recording.
+    if (mediaRecorderRef.current === rec) mediaRecorderRef.current = null;
     try {
       if (rec.state !== "inactive") rec.stop();
     } catch {}
-    mediaRecorderRef.current = null;
   };
 
   const cleanup = () => {
@@ -72,6 +94,8 @@ export default function Broadcaster() {
       } catch {}
     });
     callsRef.current = [];
+    connsRef.current = [];
+    remoteRef.current.recording = false;
     destroyPeer(peerRef.current);
     peerRef.current = null;
     if (streamRef.current) {
@@ -168,18 +192,238 @@ export default function Broadcaster() {
         setStatus((prev) => (prev === "connected" ? "waiting" : prev));
       });
 
+      // ---- Remote control (Viewer -> this camera phone) ----
+      const remote = remoteRef.current;
+      remote.facing = "environment";
+      remote.quality = "720p";
+      remote.micOn = true;
+      remote.torchOn = false;
+      remote.zoom = null;
+      remote.recording = false;
+
+      const capabilities = () => {
+        const track = streamRef.current?.getVideoTracks()[0];
+        const caps = track?.getCapabilities?.() || {};
+        return {
+          flip: true,
+          mic: true,
+          quality: true,
+          snapshot: true,
+          record: canRecord(),
+          torch: !!caps.torch,
+          zoom: caps.zoom
+            ? { min: caps.zoom.min ?? 1, max: caps.zoom.max ?? 1, step: caps.zoom.step || 0.1 }
+            : null,
+          ios: isIOSDevice(),
+        };
+      };
+      const remoteState = () => ({
+        facing: remote.facing,
+        quality: remote.quality,
+        micOn: remote.micOn,
+        torchOn: remote.torchOn,
+        zoom: remote.zoom,
+        recording: remote.recording,
+        recordStartedAt: remote.recording ? remote.recordStartedAt : null,
+      });
+      const broadcastStatus = () => {
+        const msg = buildStatus(capabilities(), remoteState());
+        connsRef.current.forEach((c) => {
+          try {
+            if (c.open) c.send(msg);
+          } catch {}
+        });
+      };
       const setTorch = async (on) => {
-        const track = media.getVideoTracks()[0];
+        const track = streamRef.current?.getVideoTracks()[0];
         if (!track?.getCapabilities) return false;
-        const caps = track.getCapabilities();
-        if (!caps.torch) return false;
+        if (!track.getCapabilities().torch) return false;
         try {
           await track.applyConstraints({ advanced: [{ torch: !!on }] });
+          remote.torchOn = !!on;
           return true;
         } catch {
           return false;
         }
       };
+
+      // Swap the live video track (flip / quality) without dropping viewers.
+      // The old track is stopped BEFORE getUserMedia (iOS Safari throws
+      // NotReadableError with two cameras open); if the new camera fails,
+      // the previous one is reopened so this phone never goes blind.
+      // Viewers get replaceTrack on their sender; only if that fails is
+      // the stream re-pushed on a fresh call (new call first, old call
+      // closed after, and the viewer ignores closes from superseded
+      // calls, so its session state survives).
+      const replaceVideoTrack = async (facing, quality) => {
+        const stream = streamRef.current;
+        const oldTrack = stream.getVideoTracks()[0] || null;
+        const swap = await openReplacementVideoTrack({
+          stream,
+          getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
+          facing,
+          quality,
+          prevFacing: remote.facing,
+          prevQuality: remote.quality,
+        });
+        if (!swap.track) {
+          throw new Error(
+            `Camera switch failed and the previous camera could not be reopened: ${
+              swap.error?.message || swap.error || "unknown error"
+            }`
+          );
+        }
+        const newTrack = swap.track;
+        stream.addTrack(newTrack);
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          videoRef.current.play().catch(() => {});
+        }
+        let replaced = 0;
+        let repushed = 0;
+        for (const call of [...callsRef.current]) {
+          try {
+            const sender = call.peerConnection
+              ?.getSenders()
+              .find((s) => s.track?.kind === "video" || s.track === oldTrack);
+            if (!sender) throw new Error("no video sender");
+            await sender.replaceTrack(newTrack);
+            replaced += 1;
+          } catch {
+            // Re-push on a fresh call first, then close the stale one.
+            // The viewer treats the new incoming call as current and
+            // ignores the old call's close, so no disconnect/reconnect
+            // cycle or session-state loss.
+            callsRef.current = callsRef.current.filter((c) => c !== call);
+            pushStream(call.peer, { force: true });
+            repushed += 1;
+            try {
+              call.close();
+            } catch {}
+          }
+        }
+        remote.facing = swap.facing;
+        remote.quality = swap.quality;
+        remote.torchOn = false;
+        remote.zoom = null;
+        return { replaced, repushed, fellBack: swap.fellBack, error: swap.error };
+      };
+
+      const remoteRecordStart = () => {
+        if (remote.recording || mediaRecorderRef.current) {
+          return { ok: false, error: "Already recording on the camera phone" };
+        }
+        if (!canRecord()) return { ok: false, error: "This camera browser cannot record" };
+        const ok = startRecorder(streamRef.current, { remote: true });
+        if (!ok) return { ok: false, error: "Could not start recording on the camera phone" };
+        remote.recording = true;
+        remote.recordStartedAt = Date.now();
+        return { ok: true };
+      };
+      const remoteRecordStop = () => {
+        if (!remote.recording) return { ok: false, error: "Not recording on the camera phone" };
+        remote.recording = false;
+        stopRecorder(); // onstop saves to IndexedDB + download UI, then status broadcast
+        return { ok: true, detail: { saving: true } };
+      };
+      const remoteSnapshot = async () => {
+        const video = videoRef.current;
+        if (!video?.videoWidth) return { ok: false, error: "Camera preview not ready" };
+        const canvas = document.createElement("canvas");
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        canvas.getContext("2d").drawImage(video, 0, 0);
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
+        if (!blob) return { ok: false, error: "Snapshot failed" };
+        const name = `remote-snapshot-${Date.now()}.jpg`;
+        await saveRecording({ blob, name, kind: "remote-snapshot", mime: "image/jpeg" });
+        return { ok: true, detail: { name, size: blob.size } };
+      };
+
+      const handleRemoteCommand = async (conn, raw) => {
+        const parsed = parseRemoteCommand(raw);
+        if (!parsed) return; // unknown commands ignored
+        let result = { ok: true };
+        try {
+          if (parsed.invalid) {
+            result = { ok: false, error: `Invalid ${parsed.cmd} command` };
+          } else if (parsed.cmd === "status") {
+            result = { ok: true };
+          } else if (parsed.cmd === "torch") {
+            const ok = await setTorch(parsed.on);
+            result = ok
+              ? { ok: true }
+              : { ok: false, error: "Torch not supported on this camera/browser" };
+            if (parsed.legacy) {
+              try {
+                conn.send({ type: "torch", on: parsed.on, ok });
+              } catch {}
+            }
+          } else if (parsed.cmd === "mic") {
+            streamRef.current?.getAudioTracks().forEach((t) => {
+              t.enabled = parsed.on;
+            });
+            remote.micOn = parsed.on;
+          } else if (parsed.cmd === "flip" || parsed.cmd === "quality") {
+            // Swapping/stopping the active video track breaks an active
+            // MediaRecorder session, so refuse while recording.
+            const rejection = cameraChangeRejection({
+              recording: remote.recording,
+              hasRecorder: !!mediaRecorderRef.current,
+            });
+            if (rejection) {
+              result = rejection;
+            } else {
+              const swap =
+                parsed.cmd === "flip"
+                  ? await replaceVideoTrack(
+                      remote.facing === "environment" ? "user" : "environment",
+                      remote.quality
+                    )
+                  : await replaceVideoTrack(remote.facing, parsed.quality);
+              result = swap.fellBack
+                ? {
+                    ok: false,
+                    error:
+                      "Could not switch camera — restored the previous camera instead",
+                    detail: { repushed: swap.repushed, fellBack: true },
+                  }
+                : { ok: true, detail: { repushed: swap.repushed } };
+            }
+          } else if (parsed.cmd === "zoom") {
+            const track = streamRef.current?.getVideoTracks()[0];
+            const caps = track?.getCapabilities?.() || {};
+            if (!caps.zoom) {
+              result = { ok: false, error: "Zoom not supported on this camera/browser" };
+            } else {
+              const value = Math.min(caps.zoom.max ?? parsed.value, Math.max(caps.zoom.min ?? 1, parsed.value));
+              await track.applyConstraints({ advanced: [{ zoom: value }] });
+              remote.zoom = value;
+            }
+          } else if (parsed.cmd === "record") {
+            result = parsed.action === "start" ? remoteRecordStart() : remoteRecordStop();
+          } else if (parsed.cmd === "snapshot") {
+            result = await remoteSnapshot();
+          }
+        } catch (err) {
+          result = { ok: false, error: err?.message || "Command failed on camera phone" };
+        }
+        try {
+          conn.send(
+            buildAck(parsed.cmd, result.ok, {
+              error: result.error,
+              detail: result.detail,
+              capabilities: capabilities(),
+              state: remoteState(),
+            })
+          );
+        } catch {}
+        broadcastStatus();
+      };
+      // Expose for recorder onstop (defined outside startBroadcast).
+      remoteRef.current.broadcastStatus = broadcastStatus;
+      remoteRef.current.capabilities = capabilities;
+      remoteRef.current.state = remoteState;
 
       peer.on("call", (incoming) => {
         incoming.answer();
@@ -193,9 +437,12 @@ export default function Broadcaster() {
         });
       });
 
-      const pushStream = (targetPeerId) => {
-        if (!media || !peer) return;
-        const call = peer.call(targetPeerId, media);
+      const pushStream = (targetPeerId, { force = false } = {}) => {
+        if (!streamRef.current || !peer) return;
+        // Don't stack duplicate calls to the same viewer (conn-open pushes
+        // twice as a race guard); force is for replaceTrack re-push.
+        if (!force && callsRef.current.some((c) => c.peer === targetPeerId && c.open)) return;
+        const call = peer.call(targetPeerId, streamRef.current);
         if (!call) return;
         callsRef.current.push(call);
         setStatus("connected");
@@ -210,22 +457,35 @@ export default function Broadcaster() {
         });
       };
 
+      // Serialize remote commands across all viewers: rapid flip /
+      // quality / record commands run one at a time instead of racing
+      // and leaking media tracks.
+      const commandQueue = createCommandQueue();
       peer.on("connection", (conn) => {
-        conn.on("data", async (msg) => {
-          if (msg?.type === "torch") {
-            const ok = await setTorch(msg.on);
-            try {
-              conn.send({ type: "torch", on: msg.on, ok });
-            } catch {}
-          }
+        connsRef.current.push(conn);
+        conn.on("data", (msg) => {
           if (msg?.type === "request-stream") {
             pushStream(conn.peer);
+            return;
           }
+          if (msg?.type === "hello") {
+            try {
+              conn.send(buildStatus(capabilities(), remoteState()));
+            } catch {}
+            return;
+          }
+          commandQueue.enqueue(() => handleRemoteCommand(conn, msg));
         });
         conn.on("open", () => {
+          try {
+            conn.send(buildStatus(capabilities(), remoteState()));
+          } catch {}
           pushStream(conn.peer);
           // Push again shortly in case the first call races the viewer
           setTimeout(() => pushStream(conn.peer), 1200);
+        });
+        conn.on("close", () => {
+          connsRef.current = connsRef.current.filter((c) => c !== conn);
         });
       });
 
@@ -249,25 +509,54 @@ export default function Broadcaster() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const startRecorder = (stream) => {
+  const startRecorder = (stream, { remote = false } = {}) => {
     const mime = pickRecorderMime();
-    if (!mime || typeof MediaRecorder === "undefined") {
+    if (typeof MediaRecorder === "undefined") {
       toast.error("This phone cannot record while hidden");
       return false;
     }
+    if (mediaRecorderRef.current) return false; // one recorder at a time
     try {
-      recordChunksRef.current = [];
-      const rec = new MediaRecorder(stream, { mimeType: mime });
+      const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+      // Each recorder owns its chunks: a fast stop-then-restart must not
+      // let a late onstop from the old recorder see or overwrite the new
+      // recording's data.
+      const chunks = [];
       rec.ondataavailable = (e) => {
-        if (e.data && e.data.size) recordChunksRef.current.push(e.data);
+        if (e.data && e.data.size) chunks.push(e.data);
       };
-      rec.onstop = () => {
-        const blob = new Blob(recordChunksRef.current, { type: rec.mimeType || mime });
-        if (recordingUrlRef.current) URL.revokeObjectURL(recordingUrlRef.current);
-        const url = URL.createObjectURL(blob);
-        recordingUrlRef.current = url;
-        setRecordingUrl(url);
-        setRecordingName(`camera-${Date.now()}.${recorderExtension(rec.mimeType || mime)}`);
+      const startedAt = Date.now();
+      rec.onstop = async () => {
+        // A newer recorder may already be running (stop-then-restart).
+        // This clip still saves, but it must not clear the new
+        // recording's state or overwrite its download UI.
+        const superseded =
+          !!mediaRecorderRef.current && mediaRecorderRef.current !== rec;
+        const blob = new Blob(chunks, { type: rec.mimeType || mime });
+        const name = `${remote ? "remote" : "camera"}-${Date.now()}.${recorderExtension(rec.mimeType || mime)}`;
+        if (!superseded) {
+          if (recordingUrlRef.current) URL.revokeObjectURL(recordingUrlRef.current);
+          const url = URL.createObjectURL(blob);
+          recordingUrlRef.current = url;
+          setRecordingUrl(url);
+          setRecordingName(name);
+        }
+        // Persist on this phone so it survives the tab closing.
+        try {
+          await saveRecording({
+            blob,
+            name,
+            kind: remote ? "remote-camcorder" : "stealth",
+            mime: blob.type,
+            durationMs: Date.now() - startedAt,
+          });
+        } catch {}
+        if (!superseded) {
+          if (mediaRecorderRef.current === rec) mediaRecorderRef.current = null;
+          remoteRef.current.recording = false;
+          remoteRef.current.lastRecording = { name, size: blob.size };
+        }
+        remoteRef.current.broadcastStatus?.();
       };
       rec.start(1000);
       mediaRecorderRef.current = rec;
@@ -451,7 +740,9 @@ export default function Broadcaster() {
                   Copy viewer link
                 </button>
                 <p className="mt-3 text-center text-xs text-amber-300/80">
-                  Keep this tab open and the phone plugged in while you are away.
+                  Keep this tab open, in the foreground and unlocked, and the phone plugged in
+                  while you are away. On iPhone Safari the camera stops if the screen locks or
+                  you switch apps, and torch/zoom remote control usually are not available.
                 </p>
               </div>
             )}

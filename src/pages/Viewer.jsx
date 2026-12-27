@@ -10,7 +10,9 @@ import {
   LayoutGrid,
   Maximize2,
   Mic,
+  MicOff,
   PictureInPicture2,
+  SwitchCamera,
   Plus,
   SlidersHorizontal,
   Square,
@@ -33,6 +35,7 @@ import { defaultLayout, gridClass, MAX_CAMERAS } from "@/lib/layout";
 import { normalizePairingCode } from "@/lib/pairing";
 import { recorderExtension, startMediaRecorder } from "@/lib/recording";
 import { deleteRecording, listRecordings, saveRecording } from "@/lib/recordStore";
+import { torchMessage } from "@/lib/remoteControl";
 import { getLastCamera, getRoster, upsertRoster } from "@/lib/storage";
 import { requestWakeLock } from "@/lib/wakeLock";
 
@@ -44,6 +47,8 @@ function makeSlot(code) {
     error: "",
     muted: false,
     volume: 1,
+    torchOn: false,
+    remote: null, // { capabilities, state } reported by the camera phone
     eq: emptyToggles(),
   };
 }
@@ -74,7 +79,7 @@ export default function Viewer() {
   const [now, setNow] = useState(Date.now());
   const [clips, setClips] = useState([]);
   const [talking, setTalking] = useState(false);
-  const [torchOn, setTorchOn] = useState(false);
+  const [remoteOpen, setRemoteOpen] = useState(false);
   const [needGesture, setNeedGesture] = useState(false);
   const [chromeVisible, setChromeVisible] = useState(true);
 
@@ -84,6 +89,7 @@ export default function Viewer() {
   const streamsRef = useRef(new Map());
   const videoElsRef = useRef(new Map());
   const recorderRef = useRef(null);
+  const clipsRef = useRef([]);
   const compositeRef = useRef(null);
   const gridRef = useRef(null);
   const chromeTimerRef = useRef(null);
@@ -91,6 +97,20 @@ export default function Viewer() {
   useEffect(() => {
     slotsRef.current = slots;
   }, [slots]);
+
+  useEffect(() => {
+    clipsRef.current = clips;
+  }, [clips]);
+
+  // Revoke clip object URLs on unmount so they don't leak.
+  useEffect(
+    () => () => {
+      clipsRef.current.forEach((clip) => {
+        if (clip.url) URL.revokeObjectURL(clip.url);
+      });
+    },
+    []
+  );
 
   useEffect(() => {
     listRecordings()
@@ -228,9 +248,35 @@ export default function Viewer() {
       onClose: () => patchSlot(slot.id, { status: "connecting" }),
       onError: (error) => patchSlot(slot.id, { error, status: "connecting" }),
       onMessage: (msg) => {
-        if (msg?.type === "torch" && msg.ok === false) {
-          toast.error("This camera cannot turn on the lamp");
-          setTorchOn(false);
+        if (msg?.type === "torch") {
+          // Legacy ack from an older camera phone.
+          patchSlot(slot.id, { torchOn: msg.ok ? !!msg.on : false });
+          if (msg.ok === false) toast.error("This camera cannot turn on the lamp");
+        }
+        if (msg?.type === "status" || msg?.type === "ack") {
+          if (msg.capabilities || msg.state) {
+            patchSlot(slot.id, {
+              remote: { capabilities: msg.capabilities || {}, state: msg.state || {} },
+              ...(typeof msg.state?.torchOn === "boolean"
+                ? { torchOn: msg.state.torchOn }
+                : {}),
+            });
+          }
+          if (msg.type === "ack") {
+            if (msg.ok) {
+              if (msg.cmd === "snapshot") toast.success("Snapshot saved on the camera phone");
+              if (msg.cmd === "record" && msg.state?.recording)
+                toast.success("Recording on the camera phone");
+              if (msg.cmd === "record" && !msg.state?.recording)
+                toast.success("Recording saved on the camera phone");
+            } else {
+              toast.error(msg.error || `Camera refused: ${msg.cmd}`);
+              if (msg.cmd === "torch") patchSlot(slot.id, { torchOn: false });
+            }
+            if (msg.ok && msg.detail?.repushed > 0) {
+              toast("Camera reconnecting with the new picture…");
+            }
+          }
         }
       },
     });
@@ -410,11 +456,26 @@ export default function Viewer() {
     setTalking(false);
   };
 
+  const sendRemote = (cmd, payload = {}) => {
+    if (!focused || focused.status !== "connected") {
+      toast.error("Connect to the camera first");
+      return;
+    }
+    // Older camera phones never send a capability status and only
+    // understand the legacy torch message; use it until status arrives.
+    if (cmd === "torch") {
+      sessionsRef.current
+        .get(focused.id)
+        ?.send(torchMessage(!!focused.remote, payload.on));
+      patchSlot(focused.id, { torchOn: !!payload.on });
+      return;
+    }
+    sessionsRef.current.get(focused.id)?.send({ type: "cmd", cmd, ...payload });
+  };
+
   const toggleTorch = () => {
     if (!focused || focused.status !== "connected") return;
-    const next = !torchOn;
-    sessionsRef.current.get(focused.id)?.send({ type: "torch", on: next });
-    setTorchOn(next);
+    sendRemote("torch", { on: !focused.torchOn });
   };
 
   const togglePip = async () => {
@@ -593,7 +654,6 @@ export default function Viewer() {
                   videoRef={bindVideo(slot.id)}
                   onFocus={() => {
                     setFocusedId(slot.id);
-                    setTorchOn(false);
                     bumpChrome();
                   }}
                   onRemove={() => dropCamera(slot.id)}
@@ -656,7 +716,10 @@ export default function Viewer() {
                   <Mic className="w-5 h-5" />
                 </DockButton>
                 <DockButton label="Lamp" onClick={toggleTorch}>
-                  <Flashlight className={`w-5 h-5 ${torchOn ? "text-amber-300" : ""}`} />
+                  <Flashlight className={`w-5 h-5 ${focused?.torchOn ? "text-amber-300" : ""}`} />
+                </DockButton>
+                <DockButton label="Remote" onClick={() => setRemoteOpen((v) => !v)}>
+                  <SwitchCamera className="w-5 h-5" />
                 </DockButton>
                 <DockButton label="PiP" onClick={togglePip}>
                   <PictureInPicture2 className="w-5 h-5" />
@@ -665,6 +728,13 @@ export default function Viewer() {
                   <Square className="w-5 h-5" />
                 </DockButton>
               </div>
+              {remoteOpen && (
+                <RemotePanel
+                  remote={focused?.remote}
+                  connected={focused?.status === "connected"}
+                  onCommand={sendRemote}
+                />
+              )}
               {recordMenu && !recording && (
                 <div className="px-4 pb-3 grid grid-cols-3 gap-2">
                   <Button onClick={() => startRecording("video")} className="bg-white text-slate-900 hover:bg-white/90">
@@ -728,6 +798,103 @@ export default function Viewer() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+
+function RemotePanel({ remote, connected, onCommand }) {
+  const caps = remote?.capabilities || {};
+  const state = remote?.state || {};
+  const known = !!remote;
+  const btn =
+    "inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-2.5 py-2 text-xs text-white disabled:opacity-35";
+  return (
+    <div className="px-4 pb-3">
+      <p className="text-xs uppercase tracking-wide text-white/40 mb-2">
+        Remote control — camera phone
+        {known && state.facing
+          ? ` · ${state.facing === "user" ? "front" : "back"} camera · ${state.quality || ""}${state.recording ? " · REC on camera" : ""}`
+          : ""}
+      </p>
+      {!known && (
+        <p className="text-[11px] text-amber-300/80 mb-2">
+          Waiting for the camera to report what it supports. If this stays, the camera phone is
+          running an older LinkBridge — update/reload it there. Controls below still send, but
+          may be refused.
+        </p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <button className={btn} disabled={!connected || (known && !caps.flip) || !!state.recording} onClick={() => onCommand("flip")}>
+          <SwitchCamera className="w-4 h-4" /> Flip camera
+        </button>
+        <button
+          className={btn}
+          disabled={!connected || (known && !caps.mic)}
+          onClick={() => onCommand("mic", { on: !(state.micOn ?? true) })}
+        >
+          {(state.micOn ?? true) ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
+          {(state.micOn ?? true) ? "Mute cam mic" : "Unmute cam mic"}
+        </button>
+        <button
+          className={btn}
+          disabled={!connected || (known && !caps.record)}
+          onClick={() => onCommand("record", { action: state.recording ? "stop" : "start" })}
+        >
+          {state.recording ? <Square className="w-4 h-4" /> : <span className="w-3 h-3 rounded-full bg-red-500" />}
+          {state.recording ? "Stop cam recording" : "Record on camera"}
+        </button>
+        <button className={btn} disabled={!connected || (known && !caps.snapshot)} onClick={() => onCommand("snapshot")}>
+          <Camera className="w-4 h-4" /> Snapshot on camera
+        </button>
+        <button
+          className={btn}
+          disabled={!connected || (known && !caps.torch)}
+          onClick={() => onCommand("torch", { on: !state.torchOn })}
+        >
+          <Flashlight className="w-4 h-4" /> Torch{known && !caps.torch ? " (n/a)" : ""}
+        </button>
+        <label className="inline-flex items-center gap-2 text-xs text-white/70">
+          Quality
+          <select
+            value={state.quality || "720p"}
+            disabled={!connected || (known && !caps.quality) || !!state.recording}
+            onChange={(e) => onCommand("quality", { quality: e.target.value })}
+            className="rounded-lg bg-white/10 border border-white/15 px-2 py-2 text-white disabled:opacity-35"
+          >
+            {["480p", "720p", "1080p"].map((q) => (
+              <option key={q} value={q} className="text-slate-900">
+                {q}
+              </option>
+            ))}
+          </select>
+        </label>
+        {caps.zoom && (
+          <label className="inline-flex items-center gap-2 text-xs text-white/70 flex-1 min-w-[160px]">
+            Zoom
+            <input
+              type="range"
+              min={caps.zoom.min}
+              max={caps.zoom.max}
+              step={caps.zoom.step || 0.1}
+              value={state.zoom ?? caps.zoom.min}
+              disabled={!connected}
+              onChange={(e) => onCommand("zoom", { value: Number(e.target.value) })}
+              className="flex-1"
+            />
+          </label>
+        )}
+      </div>
+      {state.recording && (
+        <p className="mt-2 text-[11px] text-amber-300/80">
+          Recording on the camera phone — stop it before flipping the camera or changing quality.
+        </p>
+      )}
+      <p className="mt-2 text-[11px] text-white/35 leading-relaxed">
+        {caps.ios
+          ? "Camera phone looks like iPhone/iPad Safari: torch and zoom are usually not available to web pages there, and the camera page must stay in the foreground with the screen unlocked or streaming/recording stops."
+          : "Recordings and snapshots from Remote are saved on the camera phone itself. Torch/zoom only work where the camera browser exposes them (usually Android Chrome, not iOS Safari). Keep the camera page in the foreground and unlocked."}
+      </p>
     </div>
   );
 }

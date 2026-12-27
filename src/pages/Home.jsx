@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { ArrowRight, ChevronRight, Eye, Shield, Video } from "lucide-react";
+import { ArrowRight, Clapperboard as CamcorderIcon, ChevronRight, Eye, Shield, Video } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { getLastCamera } from "@/lib/storage";
 
@@ -50,7 +50,7 @@ export default function Home() {
             </button>
           )}
 
-          <div className="grid gap-6 sm:grid-cols-2">
+          <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
             <button
               onClick={() => navigate("/broadcaster")}
               className="text-left group focus:outline-none"
@@ -97,6 +97,30 @@ export default function Home() {
                   <div className="mt-6 inline-flex items-center gap-2 text-sm font-medium text-slate-900 group-hover:gap-3 transition-all">
                     <Eye className="w-4 h-4" />
                     Connect to a camera
+                  </div>
+                </CardContent>
+              </Card>
+            </button>
+
+            <button onClick={() => navigate("/camcorder")} className="text-left group focus:outline-none">
+              <Card className="h-full transition-all duration-300 hover:shadow-xl hover:-translate-y-1 border-slate-200 bg-white overflow-hidden">
+                <CardHeader className="pb-4">
+                  <div className="w-12 h-12 rounded-xl bg-slate-100 flex items-center justify-center mb-4 border border-slate-200">
+                    <CamcorderIcon className="w-6 h-6 text-slate-900" />
+                  </div>
+                  <CardTitle className="text-2xl">Offline Camcorder</CardTitle>
+                  <CardDescription className="text-base text-slate-500">
+                    Record video and snapshots on this device — no connection needed.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent>
+                  <p className="text-sm text-slate-400 leading-relaxed">
+                    Front/back camera, quality, torch and zoom where supported. Clips save on
+                    this phone and stay available offline to play, download, or share.
+                  </p>
+                  <div className="mt-6 inline-flex items-center gap-2 text-sm font-medium text-slate-900 group-hover:gap-3 transition-all">
+                    <CamcorderIcon className="w-4 h-4" />
+                    Open camcorder
                   </div>
                 </CardContent>
               </Card>

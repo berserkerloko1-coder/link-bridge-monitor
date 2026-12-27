@@ -119,22 +119,35 @@ export function createCameraSession({
           return;
         }
         incoming.answer();
+        // A re-pushed stream (e.g. after a camera flip where replaceTrack
+        // failed on the broadcaster) arrives as a new incoming call and
+        // supersedes the previous one. Events from a superseded call —
+        // especially its close — must not tear down the session or
+        // trigger a disconnect/reconnect cycle.
+        const superseded = call;
         call = incoming;
+        if (superseded && superseded !== incoming) {
+          try {
+            superseded.close();
+          } catch {}
+        }
+        const isCurrent = () => call === incoming;
         incoming.on("stream", (remote) => {
-          if (myGen !== generation || stopped) return;
+          if (myGen !== generation || stopped || !isCurrent()) return;
           gotStream = true;
           clearStreamTimer();
           onStream?.(remote);
           onStatus?.("connected");
         });
         incoming.on("close", () => {
-          if (myGen !== generation || stopped) return;
+          if (myGen !== generation || stopped || !isCurrent()) return;
+          call = null;
           onClose?.();
           onStatus?.("connecting");
           scheduleRetry(myGen);
         });
         incoming.on("error", (err) => {
-          if (myGen !== generation || stopped) return;
+          if (myGen !== generation || stopped || !isCurrent()) return;
           onError?.(err?.message || "Could not connect to this camera");
           onStatus?.("connecting");
           scheduleRetry(myGen);
